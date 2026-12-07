@@ -849,3 +849,47 @@ legend("topright", legend = group_names,
 legend("bottomleft", legend = paste("Log-rank p =", signif(p_value, 3)), bty = "n")
 dev.off()
 ```
+
+# BRCA1 and BRCA2 lollipop plots
+
+```{r brca-lollipop-plots, fig.width=12, fig.height=6}
+dir.create(outputs_dir, recursive = TRUE, showWarnings = FALSE)
+
+pdf(file.path(outputs_dir, "BRCA1_lollipop_plot.pdf"),
+    width = 12, height = 6)
+maftools::lollipopPlot(
+  maf = maf_object,
+  gene = "BRCA1",
+  AACol = "HGVSp_Short"
+)
+dev.off()
+# Display both plots in the report
+maftools::lollipopPlot(
+  maf = maf_object,
+  gene = "BRCA1",
+  AACol = "HGVSp_Short"
+)
+
+maftools::lollipopPlot(
+  maf = maf_object,
+  gene = "BRCA2",
+  AACol = "HGVSp_Short"
+)
+
+# Save each plot as a PDF
+lollipop_dir <- "/home1/pramkuma/qbio490_fa26_final_ovarian/outputs"
+dir.create(lollipop_dir, recursive = TRUE, showWarnings = FALSE)
+
+for (gene in c("BRCA1", "BRCA2")) {
+  pdf(file.path(lollipop_dir, paste0(gene, "_lollipop_plot.pdf")),
+      width = 12, height = 6)
+
+  maftools::lollipopPlot(
+    maf = maf_object,
+    gene = gene,
+    AACol = "HGVSp_Short"
+  )
+
+  dev.off()
+}
+```
