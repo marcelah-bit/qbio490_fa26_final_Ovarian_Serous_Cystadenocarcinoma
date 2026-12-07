@@ -1,0 +1,500 @@
+---
+title: "QBIO Final"
+output: html_document
+date: "2026-11-30"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+```{r}
+project_dir <- "/home1/pramkuma/qbio490_fa26_final_cancertype"
+
+outputs_dir <- file.path(project_dir, "outputs")
+
+dir.create(
+  outputs_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# Use this folder for later R Markdown chunks
+knitr::opts_knit$set(root.dir = outputs_dir)
+
+# Confirm it was created
+dir.exists(outputs_dir)
+```
+```{r packages}
+library(TCGAbiolinks)
+library(maftools)
+library(ggplot2)
+```
+
+```{r mutation-data}
+maf_query <- GDCquery(
+  project = "TCGA-OV",
+  data.category = "Simple Nucleotide Variation",
+  data.type = "Masked Somatic Mutation",
+  workflow.type = "Aliquot Ensemble Somatic Variant Merging and Masking",
+  access = "open"
+)
+
+GDCdownload(
+  maf_query,
+  method = "api",
+  files.per.chunk = 10,
+  directory = "GDCdata"
+)
+
+maf <- GDCprepare(
+  maf_query,
+  directory = "GDCdata"
+)
+
+maf_object <- read.maf(
+  maf = maf,
+```
+
+
+```{r check-mutations}
+dim(maf)
+head(maf[, c("Hugo_Symbol", "Tumor_Sample_Barcode",
+             "Variant_Classification")])
+```
+
+
+```{r mutation-data}
+isTCGA = TRUE
+```
+
+
+```{r identify-brca-patients}
+# Get mutation records without filtering the shortened barcodes
+mutation_data <- as.data.frame(maf_object@data)
+
+# Select BRCA1 and BRCA2 mutations
+brca_mutations <- mutation_data[
+  mutation_data$Hugo_Symbol %in% c("BRCA1", "BRCA2"),
+]
+
+# Identify unique patients
+brca_patients <- unique(
+  as.character(brca_mutations$Tumor_Sample_Barcode)
+)
+
+# Total number of BRCA1/2-mutant patients
+length(brca_patients)
+
+# Unique patients with mutations in each gene
+sapply(c("BRCA1", "BRCA2"), function(gene) {
+  length(unique(
+    brca_mutations$Tumor_Sample_Barcode[
+      brca_mutations$Hugo_Symbol == gene
+    ]
+  ))
+})
+
+# Save the mutation records
+write.csv(
+  brca_mutations,
+  "BRCA1_BRCA2_mutations.csv",
+  row.names = FALSE
+)
+```
+```{r copy-number-data}
+# Find gene-level copy-number files for primary tumors
+cn_query <- GDCquery(
+  project = "TCGA-OV",
+  data.category = "Copy Number Variation",
+  data.type = "Gene Level Copy Number",
+  workflow.type = "ASCAT2",
+  access = "open"
+)
+
+# Inspect the available files before downloading
+cn_files <- getResults(cn_query)
+
+colnames(cn_files)
+head(cn_files$cases)
+
+```
+
+```{r}
+# Find files containing a primary-tumor barcode
+has_primary_tumor <- vapply(
+  strsplit(as.character(cn_files$cases), ";", fixed = TRUE),
+  function(barcodes) {
+    any(substr(trimws(barcodes), 14, 15) == "01")
+  },
+  logical(1)
+)
+
+# Restrict the query to those files
+cn_query$results[[1]] <- cn_files[
+  has_primary_tumor,
+  ,
+  drop = FALSE
+]
+
+# Check how many files remain
+nrow(getResults(cn_query))
+
+# Download
+GDCdownload(
+  cn_query,
+  method = "api",
+  files.per.chunk = 10,
+  directory = "GDCdata"
+)
+
+```
+```{r}
+cn_data <- GDCprepare(
+  cn_query,
+  directory = "GDCdata",
+  summarizedExperiment = FALSE
+)
+
+# Check the result
+class(cn_data)
+dim(cn_data)
+
+# Inspect a small portion
+head(as.data.frame(cn_data)[, 1:6], 3)
+```
+```{r extract-ccne1}
+# Convert to a standard data frame
+cn_table <- as.data.frame(cn_data)
+
+# Find the CCNE1 row
+ccne1_row <- cn_table[
+  cn_table$gene_name == "CCNE1" & !is.na(cn_table$gene_name),
+  ,
+  drop = FALSE
+]
+
+# Select total copy-number columns
+# Exclude min_copy_number and max_copy_number columns
+copy_columns <- grep(
+  "_copy_number$",
+  colnames(cn_table),
+  value = TRUE
+)
+
+copy_columns <- copy_columns[
+  !grepl("_(min|max)_copy_number$", copy_columns)
+]
+
+# Check that we found one gene row and some sample columns
+stopifnot(nrow(ccne1_row) == 1, length(copy_columns) > 0)
+
+# Create one row per sample measurement
+ccne1_data <- data.frame(
+  sample_pair = copy_columns,
+  copy_number = as.numeric(
+    unlist(ccne1_row[, copy_columns, drop = FALSE],
+           use.names = FALSE)
+  )
+)
+
+# Inspect the measurements
+head(ccne1_data)
+
+# Count samples at each copy-number value, including missing values
+table(ccne1_data$copy_number, useNA = "ifany")
+```
+```{r identify-ccne1-patients}
+# Remove the measurement suffix from each column name
+sample_pairs <- sub(
+  "_copy_number$",
+  "",
+  ccne1_data$sample_pair
+)
+
+# Extract the PRIMARY TUMOR barcode from each tumor-normal pair
+ccne1_data$tumor_sample <- vapply(
+  strsplit(sample_pairs, ";", fixed = TRUE),
+  function(barcodes) {
+    barcodes <- trimws(barcodes)
+    tumor <- barcodes[substr(barcodes, 14, 15) == "01"]
+
+    if (length(tumor) == 1) tumor else NA_character_
+  },
+  character(1)
+)
+
+# Check that every measurement has an identifiable primary tumor
+stopifnot(!anyNA(ccne1_data$tumor_sample))
+
+# Extract patient IDs
+ccne1_data$patient_id <- substr(
+  ccne1_data$tumor_sample, 1, 12
+)
+
+# Apply the exploratory high-copy cutoff
+ccne1_cutoff <- 6
+
+ccne1_data$high_copy <- (
+  ccne1_data$copy_number >= ccne1_cutoff
+)
+
+# Unique patients with CCNE1 high copy number
+ccne1_patients <- unique(
+  ccne1_data$patient_id[
+    !is.na(ccne1_data$high_copy) & ccne1_data$high_copy
+  ]
+)
+
+# Number of high-copy patients
+length(ccne1_patients)
+
+# Check for repeated patient measurements
+sum(duplicated(ccne1_data$patient_id))
+
+# How many also have a BRCA1/2 mutation?
+length(intersect(brca_patients, ccne1_patients))
+
+# Save the measurements and classifications
+write.csv(
+  ccne1_data,
+  "CCNE1_copy_number_status.csv",
+  row.names = FALSE
+)
+```
+
+```{r check-duplicate-copy-number}
+# Find patients represented more than once
+duplicate_ids <- unique(
+  ccne1_data$patient_id[
+    duplicated(ccne1_data$patient_id)
+  ]
+)
+
+# Show all measurements for those patients
+ccne1_data[
+  ccne1_data$patient_id %in% duplicate_ids,
+  c("patient_id", "tumor_sample", "copy_number", "high_copy")
+]
+```
+```{r create-patient-groups}
+# 1. Keep one copy-number record per patient
+# Sorting retains 01A before 01R for the duplicate we checked
+ccne1_data <- ccne1_data[
+  order(ccne1_data$patient_id, ccne1_data$tumor_sample),
+]
+
+cn_patients <- ccne1_data[
+  !duplicated(ccne1_data$patient_id),
+  c("patient_id", "copy_number", "high_copy")
+]
+
+# 2. Check primary tumors using ORIGINAL mutation barcodes
+primary_maf <- as.data.frame(maf)
+
+# Stop if the original barcodes are unexpectedly shortened
+stopifnot(all(nchar(primary_maf$Tumor_Sample_Barcode) >= 16))
+
+primary_maf <- primary_maf[
+  substr(primary_maf$Tumor_Sample_Barcode, 14, 15) == "01",
+]
+
+primary_maf$patient_id <- substr(
+  primary_maf$Tumor_Sample_Barcode, 1, 12
+)
+
+# Use the same nonsynonymous mutation classes as maf_object
+mutation_classes <- unique(
+  as.character(maf_object@data$Variant_Classification)
+)
+
+brca_patients <- unique(
+  primary_maf$patient_id[
+    primary_maf$Hugo_Symbol %in% c("BRCA1", "BRCA2") &
+      primary_maf$Variant_Classification %in% mutation_classes
+  ]
+)
+
+# Only classify mutation status for patients represented in this MAF
+mutation_patients <- data.frame(
+  patient_id = unique(primary_maf$patient_id)
+)
+
+mutation_patients$BRCA_mutant <- (
+  mutation_patients$patient_id %in% brca_patients
+)
+
+# 3. Match mutation and copy-number information
+patient_groups <- merge(
+  mutation_patients,
+  cn_patients,
+  by = "patient_id",
+  all = TRUE
+)
+
+# 4. Assign groups; missing data do not mean "no alteration"
+patient_groups$Group <- with(
+  patient_groups,
+  ifelse(
+    is.na(BRCA_mutant) | is.na(high_copy),
+    "Missing genomic data",
+    ifelse(
+      BRCA_mutant & high_copy, "Both",
+      ifelse(
+        BRCA_mutant, "BRCA-mutant",
+        ifelse(high_copy, "CCNE1-high-copy", "Neither")
+      )
+    )
+  )
+)
+
+# Check the group sizes
+table(patient_groups$Group)
+
+# 5. Select the two groups for the main comparison
+comparison_patients <- patient_groups[
+  patient_groups$Group %in% c("BRCA-mutant", "CCNE1-high-copy"),
+]
+
+# Save all assignments, including excluded groups
+write.csv(
+  patient_groups,
+  "patient_group_assignments.csv",
+  row.names = FALSE
+)
+```
+```{r ccne1-by-brca-status}
+# Keep patients with both mutation status and copy-number data
+plot_data <- patient_groups[
+  !is.na(patient_groups$BRCA_mutant) &
+    !is.na(patient_groups$copy_number),
+]
+
+plot_data$BRCA_status <- ifelse(
+  plot_data$BRCA_mutant,
+  "BRCA1/2-mutant",
+  "No detected BRCA1/2 mutation"
+)
+
+p <- ggplot(
+  plot_data,
+  aes(BRCA_status, copy_number, fill = BRCA_status)
+) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.5) +
+  geom_jitter(width = 0.15, height = 0, alpha = 0.5) +
+  geom_hline(yintercept = 6, linetype = "dashed") +
+  labs(
+    title = "CCNE1 Copy Number by BRCA1/2 Mutation Status",
+    subtitle = "Dashed line: exploratory high-copy cutoff",
+    x = NULL,
+    y = "CCNE1 absolute copy number"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+print(p)
+
+ggsave(
+  file.path(outputs_dir, "CCNE1_copy_number_by_BRCA_status.pdf"),
+  plot = p,
+  width = 8,
+  height = 6
+)
+
+# Exploratory comparison of the copy-number distributions
+wilcox.test(
+  copy_number ~ BRCA_status,
+  data = plot_data,
+  exact = FALSE
+)
+```
+```{r}
+ggsave(
+  filename = file.path(
+    outputs_dir,
+    "CCNE1_copy_number_by_BRCA_status.pdf"
+  ),
+  plot = p,
+  width = 8,
+  height = 6
+)
+```
+
+```{r patient-count-bar-chart}
+# Count patients in each comparison group
+group_counts <- as.data.frame(
+  table(comparison_patients$Group)
+)
+
+colnames(group_counts) <- c("Group", "Patients")
+
+# Draw the bar chart
+patient_count_plot <- ggplot(
+  group_counts,
+  aes(x = Group, y = Patients, fill = Group)
+) +
+  geom_col(width = 0.6) +
+  geom_text(aes(label = Patients), vjust = -0.4, size = 5) +
+  expand_limits(y = max(group_counts$Patients) * 1.15) +
+  labs(
+    title = "Number of Patients by Genomic Group",
+    subtitle = "Candidate groups before clinical eligibility checks",
+    x = NULL,
+    y = "Number of patients"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+print(patient_count_plot)
+
+# Save the graph
+ggsave(
+  file.path(outputs_dir, "patient_group_counts.pdf"),
+  plot = patient_count_plot,
+  width = 7,
+  height = 5
+)
+```
+```{r}
+# --- THRESHOLD 1: BRCA1/2 Non-Silent Somatic Mutation with VAF >= 0.05 ---
+brca_muts <- maf %>%
+  filter(Hugo_Symbol %in% c("BRCA1", "BRCA2")) %>%
+  filter(!Variant_Classification %in% c("Silent", "Intron", "3'UTR", "5'UTR", "IGR", "RNA")) %>%
+  mutate(VAF = t_alt_count / t_depth) %>%
+  filter(is.na(VAF) | VAF >= 0.05)
+
+brca_patients <- unique(substr(brca_muts$Tumor_Sample_Barcode, 1, 12))
+
+# --- THRESHOLD 2: High-Level Focal CCNE1 Amplification (Copy Number >= 6) ---
+ccne1_row <- which(rowData(cnv_se)$gene_name == "CCNE1")
+ccne1_cn <- assay(cnv_se, "copy_number")[ccne1_row, ]
+
+ccne1_patients <- unique(substr(names(ccne1_cn)[!is.na(ccne1_cn) & ccne1_cn >= 6], 1, 12))
+
+# --- ASSIGN MUTUALLY EXCLUSIVE BINS ---
+clinic_3group <- clinic %>%
+  mutate(
+    patient_id = substr(Tumor_Sample_Barcode, 1, 12),
+    death_event = ifelse(vital_status == "Dead", 1, 0),
+    days_to_death = suppressWarnings(as.numeric(death_days_to)),
+    days_to_followup = suppressWarnings(as.numeric(last_contact_days_to)),
+    survival_time = ifelse(death_event == 1, days_to_death, days_to_followup),
+    has_BRCA = patient_id %in% brca_patients,
+    has_CCNE1 = patient_id %in% ccne1_patients,
+    Group = case_when(
+      has_CCNE1 & !has_BRCA  ~ "CCNE1 Amplified",
+      has_BRCA & !has_CCNE1  ~ "BRCA1/2 Mutated",
+      !has_CCNE1 & !has_BRCA ~ "Neither",
+      has_CCNE1 & has_BRCA   ~ "Double-Altered (Excluded)"
+    )
+  ) %>%
+  filter(!is.na(survival_time) & survival_time > 0)
+
+# Print exact sample sizes across all bins (including excluded double-altered count)
+print(table(clinic_3group$Group))
+
+# Filter to the 3 mutually exclusive bins for your Kaplan-Meier plot
+clinic_km <- clinic_3group %>%
+  filter(Group != "Double-Altered (Excluded)")
+
+```
+
