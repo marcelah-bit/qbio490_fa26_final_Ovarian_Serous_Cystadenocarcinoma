@@ -1,0 +1,851 @@
+---
+title: "Final"
+output: html_document
+date: "2026-12-07"
+---
+
+This analysis uses TCGA ovarian cancer (TCGA-OV) data to compare tumors with BRCA1/2 mutations (a DNA repair gene) and tumors with extra copies of CCNE1 (a cell-cycle gene). It looks at mutations, copy number, gene expression, DNA methylation and clinical survival.
+
+```{r setup}
+# Create the outputs folder (absolute path) and use it as the working directory.
+# Change project_dir if the repo is somewhere else.
+project_dir <- file.path(path.expand("~"), "qbio490_fa26_final_Ovarian_Serous_Cystadenocarcinoma")
+outputs_dir <- file.path(project_dir, "outputs")
+dir.create(outputs_dir, recursive = TRUE, showWarnings = FALSE)
+setwd(outputs_dir)
+knitr::opts_knit$set(root.dir = outputs_dir)
+```
+
+```{r packages}
+# Install any missing packages, then load them.
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager", repos = "https://cloud.r-project.org")
+}
+for (pkg in c("TCGAbiolinks", "maftools", "knitr", "sesame", "sesameData", "limma",
+              "DESeq2", "EnhancedVolcano", "SummarizedExperiment",
+              "ggplot2", "tidyverse", "dplyr")) {
+  if (!require(pkg, character.only = TRUE)) {
+    BiocManager::install(pkg, update = FALSE, ask = FALSE)
+    library(pkg, character.only = TRUE)
+  }
+}
+sesameDataCache()  # annotation files used to prepare methylation data
+```
+
+# Query, download, and prepare the data
+
+```{r methylation450}
+# DNA methylation (450K array): the fraction of DNA methylated at each CpG site.
+query <- GDCquery(project = "TCGA-OV",
+                  data.category = "DNA Methylation",
+                  data.type = "Methylation Beta Value",
+                  platform = "Illumina Human Methylation 450",
+                  data.format = "Dataframe")
+GDCdownload(query)
+methylation450 <- GDCprepare(query)
+```
+
+```{r clinical-data}
+# Clinical data: one row per patient (age, stage, survival).
+# The first two rows of the table are extra headers, so they are removed.
+# The format name differs between sources, so a second name is tried if the first fails.
+get_clin_query <- function(fmt) {
+  GDCquery(project = "TCGA-OV", data.category = "Clinical",
+           data.type = "Clinical Supplement", data.format = fmt)
+}
+clin_query <- tryCatch(get_clin_query("OV Biotab"),
+                       error = function(e) get_clin_query("BCR Biotab"))
+GDCdownload(clin_query)
+clinical.OVtab.all <- GDCprepare(clin_query)
+clinic <- clinical.OVtab.all$clinical_patient_ov[-c(1,2),]
+```
+
+```{r mutation-data}
+# MAF: somatic mutations, one row per mutation per tumor.
+# The patient ID column is renamed to the name maftools expects.
+colnames(clinic)[ colnames(clinic) == "bcr_patient_barcode" ] <- 
+"Tumor_Sample_Barcode" 
+
+
+maf_query <- GDCquery( 
+project = "TCGA-OV", 
+data.category = "Simple Nucleotide Variation", 
+access = "open", 
+data.type = "Masked Somatic Mutation", 
+workflow.type = "Aliquot Ensemble Somatic Variant Merging and Masking" 
+)
+
+GDCdownload(maf_query, method = "api",  files.per.chunk = 100) 
+maf <- GDCprepare(maf_query) 
+maf_object <- read.maf(maf = maf, 
+clinicalData = clinic, 
+isTCGA = TRUE)
+```
+
+```{r rna-data}
+# RNA-seq: read counts per gene per tumor.
+rna_query <- GDCquery(project ="TCGA-OV",
+                      data.category = "Transcriptome Profiling",
+                      data.type = "Gene Expression Quantification", 
+                      workflow.type = "STAR - Counts")
+GDCdownload(rna_query)
+rna_se <- GDCprepare(rna_query)
+```
+
+```{r rna-explore}
+# Check the size and labels of the sample table, gene table and count matrix.
+dim(rna_se@colData)
+dim(rna_se@rowRanges@elementMetadata)
+dim(rna_se@assays@data$unstranded)
+# colData: 
+rownames(rna_se@colData)
+colnames(rna_se@colData)
+
+# rowRanges:
+rownames(rna_se@rowRanges@elementMetadata)
+colnames(rna_se@rowRanges@elementMetadata)
+
+# what are the rows...?
+
+# unstranded: 
+rownames(rna_se@assays@data$unstranded)
+colnames(rna_se@assays@data$unstranded)
+```
+
+```{r cnv-data}
+# Copy number (ASCAT3): estimated number of copies of each gene.
+cnv_query <- GDCquery(
+  project = "TCGA-OV",
+  data.category = "Copy Number Variation",
+  data.type = "Gene Level Copy Number",
+  workflow.type = "ASCAT3"
+)
+GDCdownload(cnv_query)
+cnv_se <- GDCprepare(cnv_query)
+```
+
+```{r methylation27}
+# DNA methylation (27K array), used for the methylation comparison below.
+query <- GDCquery(project = "TCGA-OV",
+                  data.category = "DNA Methylation",
+                  data.type = "Methylation Beta Value",
+                  platform = "Illumina Human Methylation 27",
+                  data.format = "Dataframe")
+GDCdownload(query)
+methylation27 <- GDCprepare(query)
+```
+
+# Mutation and copy-number groups
+
+```{r brca-mutations}
+# List tumors carrying a BRCA1 or BRCA2 mutation (DNA repair genes).
+# Get mutation records without filtering the shortened barcodes
+mutation_data <- as.data.frame(maf_object@data)
+
+# Select BRCA1 and BRCA2 mutations
+brca_mutations <- mutation_data[
+  mutation_data$Hugo_Symbol %in% c("BRCA1", "BRCA2"),
+]
+
+# Identify unique patients
+brca_patients <- unique(
+  as.character(brca_mutations$Tumor_Sample_Barcode)
+)
+
+# Total number of BRCA1/2-mutant patients
+length(brca_patients)
+
+# Unique patients with mutations in each gene
+sapply(c("BRCA1", "BRCA2"), function(gene) {
+  length(unique(
+    brca_mutations$Tumor_Sample_Barcode[
+      brca_mutations$Hugo_Symbol == gene
+    ]
+  ))
+})
+
+# Save the mutation records
+write.csv(
+  brca_mutations,
+  "BRCA1_BRCA2_mutations.csv",
+  row.names = FALSE
+)
+```
+
+```{r copy-number-query}
+# Second copy-number query (ASCAT2), used for the CCNE1 figures.
+# Find gene-level copy-number files for primary tumors
+cn_query <- GDCquery(
+  project = "TCGA-OV",
+  data.category = "Copy Number Variation",
+  data.type = "Gene Level Copy Number",
+  workflow.type = "ASCAT2",
+  access = "open"
+)
+
+# Inspect the available files before downloading
+cn_files <- getResults(cn_query)
+
+colnames(cn_files)
+head(cn_files$cases)
+```
+
+```{r primary-tumors}
+# Keep primary tumor files only (sample code 01 in the barcode).
+# Find files containing a primary-tumor barcode
+has_primary_tumor <- vapply(
+  strsplit(as.character(cn_files$cases), ";", fixed = TRUE),
+  function(barcodes) {
+    any(substr(trimws(barcodes), 14, 15) == "01")
+  },
+  logical(1)
+)
+
+# Restrict the query to those files
+cn_query$results[[1]] <- cn_files[
+  has_primary_tumor,
+  ,
+  drop = FALSE
+]
+
+# Check how many files remain
+nrow(getResults(cn_query))
+
+# Download
+GDCdownload(
+  cn_query,
+  method = "api",
+  files.per.chunk = 10,
+  directory = "GDCdata"
+)
+```
+
+```{r copy-number-prepare}
+# Combine the downloaded files into one table.
+cn_data <- GDCprepare(
+  cn_query,
+  directory = "GDCdata",
+  summarizedExperiment = FALSE
+)
+
+# Check the result
+class(cn_data)
+dim(cn_data)
+
+# Inspect a small portion
+head(as.data.frame(cn_data)[, 1:6], 3)
+```
+
+```{r extract-ccne1}
+# Pull out copy numbers for CCNE1, a cell-cycle gene.
+# Convert to a standard data frame
+cn_table <- as.data.frame(cn_data)
+
+# Find the CCNE1 row
+ccne1_row <- cn_table[
+  cn_table$gene_name == "CCNE1" & !is.na(cn_table$gene_name),
+  ,
+  drop = FALSE
+]
+
+# Select total copy-number columns
+# Exclude min_copy_number and max_copy_number columns
+copy_columns <- grep(
+  "_copy_number$",
+  colnames(cn_table),
+  value = TRUE
+)
+
+copy_columns <- copy_columns[
+  !grepl("_(min|max)_copy_number$", copy_columns)
+]
+
+# Check that we found one gene row and some sample columns
+stopifnot(nrow(ccne1_row) == 1, length(copy_columns) > 0)
+
+# Create one row per sample measurement
+ccne1_data <- data.frame(
+  sample_pair = copy_columns,
+  copy_number = as.numeric(
+    unlist(ccne1_row[, copy_columns, drop = FALSE],
+           use.names = FALSE)
+  )
+)
+
+# Inspect the measurements
+head(ccne1_data)
+
+# Count samples at each copy-number value, including missing values
+table(ccne1_data$copy_number, useNA = "ifany")
+```
+
+```{r ccne1-patients}
+# Flag tumors with 6 or more copies of CCNE1.
+# Remove the measurement suffix from each column name
+sample_pairs <- sub(
+  "_copy_number$",
+  "",
+  ccne1_data$sample_pair
+)
+
+# Extract the PRIMARY TUMOR barcode from each tumor-normal pair
+ccne1_data$tumor_sample <- vapply(
+  strsplit(sample_pairs, ";", fixed = TRUE),
+  function(barcodes) {
+    barcodes <- trimws(barcodes)
+    tumor <- barcodes[substr(barcodes, 14, 15) == "01"]
+
+    if (length(tumor) == 1) tumor else NA_character_
+  },
+  character(1)
+)
+
+# Check that every measurement has an identifiable primary tumor
+stopifnot(!anyNA(ccne1_data$tumor_sample))
+
+# Extract patient IDs
+ccne1_data$patient_id <- substr(
+  ccne1_data$tumor_sample, 1, 12
+)
+
+# Apply the exploratory high-copy cutoff
+ccne1_cutoff <- 6
+
+ccne1_data$high_copy <- (
+  ccne1_data$copy_number >= ccne1_cutoff
+)
+
+# Unique patients with CCNE1 high copy number
+ccne1_patients <- unique(
+  ccne1_data$patient_id[
+    !is.na(ccne1_data$high_copy) & ccne1_data$high_copy
+  ]
+)
+
+# Number of high-copy patients
+length(ccne1_patients)
+
+# Check for repeated patient measurements
+sum(duplicated(ccne1_data$patient_id))
+
+# How many also have a BRCA1/2 mutation?
+length(intersect(brca_patients, ccne1_patients))
+
+# Save the measurements and classifications
+write.csv(
+  ccne1_data,
+  "CCNE1_copy_number_status.csv",
+  row.names = FALSE
+)
+```
+
+```{r duplicates}
+# Show patients measured more than once.
+# Find patients represented more than once
+duplicate_ids <- unique(
+  ccne1_data$patient_id[
+    duplicated(ccne1_data$patient_id)
+  ]
+)
+
+# Show all measurements for those patients
+ccne1_data[
+  ccne1_data$patient_id %in% duplicate_ids,
+  c("patient_id", "tumor_sample", "copy_number", "high_copy")
+]
+```
+
+```{r patient-groups}
+# Assign each patient to a group based on BRCA mutation and CCNE1 copy number.
+# 1. Keep one copy-number record per patient
+# Sorting retains 01A before 01R for the duplicate we checked
+ccne1_data <- ccne1_data[
+  order(ccne1_data$patient_id, ccne1_data$tumor_sample),
+]
+
+cn_patients <- ccne1_data[
+  !duplicated(ccne1_data$patient_id),
+  c("patient_id", "copy_number", "high_copy")
+]
+
+# 2. Check primary tumors using ORIGINAL mutation barcodes
+primary_maf <- as.data.frame(maf)
+
+# Stop if the original barcodes are unexpectedly shortened
+stopifnot(all(nchar(primary_maf$Tumor_Sample_Barcode) >= 16))
+
+primary_maf <- primary_maf[
+  substr(primary_maf$Tumor_Sample_Barcode, 14, 15) == "01",
+]
+
+primary_maf$patient_id <- substr(
+  primary_maf$Tumor_Sample_Barcode, 1, 12
+)
+
+# Use the same nonsynonymous mutation classes as maf_object
+mutation_classes <- unique(
+  as.character(maf_object@data$Variant_Classification)
+)
+
+brca_patients <- unique(
+  primary_maf$patient_id[
+    primary_maf$Hugo_Symbol %in% c("BRCA1", "BRCA2") &
+      primary_maf$Variant_Classification %in% mutation_classes
+  ]
+)
+
+# Only classify mutation status for patients represented in this MAF
+mutation_patients <- data.frame(
+  patient_id = unique(primary_maf$patient_id)
+)
+
+mutation_patients$BRCA_mutant <- (
+  mutation_patients$patient_id %in% brca_patients
+)
+
+# 3. Match mutation and copy-number information
+patient_groups <- merge(
+  mutation_patients,
+  cn_patients,
+  by = "patient_id",
+  all = TRUE
+)
+
+# 4. Assign groups; missing data do not mean "no alteration"
+patient_groups$Group <- with(
+  patient_groups,
+  ifelse(
+    is.na(BRCA_mutant) | is.na(high_copy),
+    "Missing genomic data",
+    ifelse(
+      BRCA_mutant & high_copy, "Both",
+      ifelse(
+        BRCA_mutant, "BRCA-mutant",
+        ifelse(high_copy, "CCNE1-high-copy", "Neither")
+      )
+    )
+  )
+)
+
+# Check the group sizes
+table(patient_groups$Group)
+
+# 5. Select the two groups for the main comparison
+comparison_patients <- patient_groups[
+  patient_groups$Group %in% c("BRCA-mutant", "CCNE1-high-copy"),
+]
+
+# Save all assignments, including excluded groups
+write.csv(
+  patient_groups,
+  "patient_group_assignments.csv",
+  row.names = FALSE
+)
+```
+
+```{r ccne1-boxplot}
+# Figure: CCNE1 copy number in BRCA-mutant vs. other tumors, with a Wilcoxon test.
+# Keep patients with both mutation status and copy-number data
+plot_data <- patient_groups[
+  !is.na(patient_groups$BRCA_mutant) &
+    !is.na(patient_groups$copy_number),
+]
+
+plot_data$BRCA_status <- ifelse(
+  plot_data$BRCA_mutant,
+  "BRCA1/2-mutant",
+  "No detected BRCA1/2 mutation"
+)
+
+p <- ggplot(
+  plot_data,
+  aes(BRCA_status, copy_number, fill = BRCA_status)
+) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.5) +
+  geom_jitter(width = 0.15, height = 0, alpha = 0.5) +
+  geom_hline(yintercept = 6, linetype = "dashed") +
+  labs(
+    title = "CCNE1 Copy Number by BRCA1/2 Mutation Status",
+    subtitle = "Dashed line: exploratory high-copy cutoff",
+    x = NULL,
+    y = "CCNE1 absolute copy number"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+print(p)
+
+ggsave(
+  "CCNE1_copy_number_by_BRCA_status.pdf",
+  plot = p,
+  width = 8,
+  height = 6
+)
+
+# Exploratory comparison of the copy-number distributions
+wilcox.test(
+  copy_number ~ BRCA_status,
+  data = plot_data,
+  exact = FALSE
+)
+```
+
+```{r group-counts}
+# Figure: number of patients in each of the two main groups.
+# Count patients in each comparison group
+group_counts <- as.data.frame(
+  table(comparison_patients$Group)
+)
+
+colnames(group_counts) <- c("Group", "Patients")
+
+# Draw the bar chart
+patient_count_plot <- ggplot(
+  group_counts,
+  aes(x = Group, y = Patients, fill = Group)
+) +
+  geom_col(width = 0.6) +
+  geom_text(aes(label = Patients), vjust = -0.4, size = 5) +
+  expand_limits(y = max(group_counts$Patients) * 1.15) +
+  labs(
+    title = "Number of Patients by Genomic Group",
+    subtitle = "Candidate groups before clinical eligibility checks",
+    x = NULL,
+    y = "Number of patients"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+print(patient_count_plot)
+
+# Save the graph
+ggsave(
+  "patient_group_counts.pdf",
+  plot = patient_count_plot,
+  width = 7,
+  height = 5
+)
+```
+
+```{r survival-groups}
+# Build survival groups. Mutations must be non-silent with variant allele fraction
+# (share of reads carrying the mutation) of at least 0.05.
+# --- THRESHOLD 1: BRCA1/2 Non-Silent Somatic Mutation with VAF >= 0.05 ---
+brca_muts <- maf %>%
+  filter(Hugo_Symbol %in% c("BRCA1", "BRCA2")) %>%
+  filter(!Variant_Classification %in% c("Silent", "Intron", "3'UTR", "5'UTR", "IGR", "RNA")) %>%
+  mutate(VAF = t_alt_count / t_depth) %>%
+  filter(is.na(VAF) | VAF >= 0.05)
+
+brca_patients <- unique(substr(brca_muts$Tumor_Sample_Barcode, 1, 12))
+
+# --- THRESHOLD 2: High-Level Focal CCNE1 Amplification (Copy Number >= 6) ---
+ccne1_row <- which(rowData(cnv_se)$gene_name == "CCNE1")
+ccne1_cn <- assay(cnv_se, "copy_number")[ccne1_row, ]
+
+ccne1_patients <- unique(substr(names(ccne1_cn)[!is.na(ccne1_cn) & ccne1_cn >= 6], 1, 12))
+
+# --- ASSIGN MUTUALLY EXCLUSIVE BINS ---
+clinic_3group <- clinic %>%
+  mutate(
+    patient_id = substr(Tumor_Sample_Barcode, 1, 12),
+    death_event = ifelse(vital_status == "Dead", 1, 0),
+    days_to_death = suppressWarnings(as.numeric(death_days_to)),
+    days_to_followup = suppressWarnings(as.numeric(last_contact_days_to)),
+    survival_time = ifelse(death_event == 1, days_to_death, days_to_followup),
+    has_BRCA = patient_id %in% brca_patients,
+    has_CCNE1 = patient_id %in% ccne1_patients,
+    Group = case_when(
+      has_CCNE1 & !has_BRCA  ~ "CCNE1 Amplified",
+      has_BRCA & !has_CCNE1  ~ "BRCA1/2 Mutated",
+      !has_CCNE1 & !has_BRCA ~ "Neither",
+      has_CCNE1 & has_BRCA   ~ "Double-Altered (Excluded)"
+    )
+  ) %>%
+  filter(!is.na(survival_time) & survival_time > 0)
+
+# Print exact sample sizes across all bins (including excluded double-altered count)
+print(table(clinic_3group$Group))
+
+# Filter to the 3 mutually exclusive bins for your Kaplan-Meier plot
+clinic_km <- clinic_3group %>%
+  filter(Group != "Double-Altered (Excluded)")
+```
+
+# Transcriptomic profiles
+
+```{r rna-groups-define}
+# Define the BRCA-only and CCNE1-only patients used for the volcano plots.
+brca_maf <- subsetMaf(maf = maf_object, genes = c("BRCA1", "BRCA2"))
+brca_patients <- unique(substr(brca_maf@data$Tumor_Sample_Barcode, 1, 12))
+
+cnv_matrix <- assay(cnv_se, "copy_number")
+ccne1_row <- which(rowData(cnv_se)$gene_name == "CCNE1")
+ccne1_scores <- cnv_matrix[ccne1_row, ]
+ccne1_patients <- unique(substr(names(ccne1_scores)[!is.na(ccne1_scores) & ccne1_scores >= 6], 1, 12))
+
+
+overlap <- intersect(brca_patients, ccne1_patients)
+print(paste("Overlapping patients:", length(overlap)))
+
+brca_only <- setdiff(brca_patients, overlap)
+ccne1_only <- setdiff(ccne1_patients, overlap)
+```
+
+```{r group-sizes}
+# Group sizes.
+print(paste("BRCA1/2 patients:", length(brca_patients)))
+print(paste("CCNE1 patients:", length(ccne1_patients)))
+```
+
+```{r rna-subset}
+# Keep RNA-seq samples belonging to either group.
+rna_patients <- substr(colnames(rna_se), 1, 12)
+
+colData(rna_se)$genomic_group <- case_when(
+  rna_patients %in% brca_only  ~ "BRCA_Mutant",
+  rna_patients %in% ccne1_only ~ "CCNE1_Amplified",
+  TRUE                         ~ "Neither"
+)
+
+rna_sub <- rna_se[, colData(rna_se)$genomic_group %in% c("BRCA_Mutant", "CCNE1_Amplified")]
+sub_patients <- substr(colnames(rna_sub), 1, 12)
+```
+
+```{r rna-metadata}
+# Collect age and stage for each sample.
+clin_idx <- match(sub_patients, clinic$Tumor_Sample_Barcode)
+meta <- data.frame(
+  sample_id     = colnames(rna_sub),
+  patient_id    = sub_patients,
+  genomic_group = colData(rna_sub)$genomic_group,
+  age_raw       = as.numeric(clinic$age_at_initial_pathologic_diagnosis[clin_idx]),
+  stage_raw     = clinic$clinical_stage[clin_idx],
+  row.names     = colnames(rna_sub)
+)
+```
+
+```{r covariates}
+# Standardize age and simplify stage.
+# The first pattern is anchored so that Stage III is not counted as Stage II.
+meta$age_clean <- as.numeric(scale(meta$age_raw))
+meta$stage_clean <- case_when(
+  grepl("^Stage (I|II)[ABC]?$", meta$stage_raw) ~ "Stage_I_II",
+  grepl("Stage III", meta$stage_raw) ~ "Stage_III",
+  grepl("Stage IV", meta$stage_raw)  ~ "Stage_IV",
+  TRUE ~ NA_character_
+)
+```
+
+```{r rna-filter}
+# Drop samples with missing age or stage, and repeat samples from a patient.
+valid <- !is.na(meta$age_clean) & !is.na(meta$stage_clean) & !duplicated(meta$patient_id)
+rna_sub <- rna_sub[, valid]
+meta <- meta[valid, ]
+
+meta$genomic_group <- factor(meta$genomic_group, levels = c("CCNE1_Amplified", "BRCA_Mutant"))
+meta$stage_clean   <- factor(meta$stage_clean)
+
+print(table(meta$genomic_group))
+```
+
+```{r counts}
+# Build a count matrix labeled by gene name.
+counts_matrix <- assay(rna_sub, "unstranded")
+gene_symbols <- rowData(rna_sub)$gene_name
+keep_genes <- !is.na(gene_symbols) & !duplicated(gene_symbols)
+counts_matrix <- counts_matrix[keep_genes, ]
+rownames(counts_matrix) <- gene_symbols[keep_genes]
+```
+
+```{r deseq}
+# DESeq2 tests each gene for expression differences, adjusting for stage and age.
+dds <- DESeqDataSetFromMatrix(
+  countData = round(counts_matrix),
+  colData   = meta,
+  design    = ~ stage_clean + age_clean + genomic_group
+)
+
+dds <- dds[rowSums(counts(dds) >= 10) >= 10, ]
+dds <- DESeq(dds)
+
+res <- results(dds, contrast = c("genomic_group", "BRCA_Mutant", "CCNE1_Amplified"))
+res_df <- as.data.frame(res) %>%
+  rownames_to_column(var = "gene") %>%
+  filter(!is.na(padj))
+```
+
+```{r rna-volcano}
+# Volcano plot: fold change vs. significance. Right = higher in BRCA-mutant.
+genes_to_highlight <- c("CCNE1", "BRCA1", "BRCA2", "RB1", "CDK2", "CDKN2A", "CXCL9", "CXCL10")
+
+rna_volcano <- EnhancedVolcano(
+  res_df,
+  lab = res_df$gene,
+  x = "log2FoldChange",
+  y = "padj",
+  selectLab = intersect(genes_to_highlight, res_df$gene),
+  title = "BRCA1/2-Mutant vs. CCNE1-Amplified HGSC",
+  subtitle = "Controlled for Age & Clinical Stage (Left=CCNE1-Amp | Right=BRCA-Mut)",
+  pCutoff = 0.05,
+  FCcutoff = 1.0,
+  pointSize = 2.2,
+  labSize = 4.5,
+  drawConnectors = TRUE,
+  legendPosition = "top",
+  legendLabSize = 12,
+  axisLabSize = 14,
+  xlim = c(-5, 5),
+  ylim = c(0, 15)
+)
+print(rna_volcano)
+ggsave("RNA_volcano.png", rna_volcano, width = 10, height = 8, dpi = 300)
+```
+
+# Methylation
+
+```{r methylation-prep}
+# Keep CpG sites mapped to one gene with no missing values, and label the groups.
+methylation_clinical <- as.data.frame(colData(methylation27))
+betas <- as.data.frame(assay(methylation27))
+cpg_sites <- as.data.frame(rowRanges(methylation27))
+
+site_mask <- !grepl('-', cpg_sites$gene) & !grepl(';', cpg_sites$gene) & !is.na(cpg_sites$gene) & complete.cases(betas)
+betas <- betas[site_mask, ]
+cpg_sites <- cpg_sites[site_mask, ]
+
+meth_patients <- substr(rownames(methylation_clinical), 1, 12)
+
+methylation_clinical$genomic_group <- case_when(
+  meth_patients %in% brca_only  ~ "BRCA_Mutant",
+  meth_patients %in% ccne1_only ~ "CCNE1_Amplified",
+  TRUE                          ~ "Neither"
+)
+
+keep_unique <- !duplicated(meth_patients)
+methylation_clinical <- methylation_clinical[keep_unique, ]
+betas_clean <- betas[, keep_unique]
+
+print(table(methylation_clinical$genomic_group))
+```
+
+```{r methylation-model}
+# Convert beta values to M-values (better for linear models) and compare groups with limma.
+sub_mask <- methylation_clinical$genomic_group %in% c("BRCA_Mutant", "CCNE1_Amplified")
+clin_sub <- methylation_clinical[sub_mask, ]
+betas_sub <- betas_clean[, sub_mask]
+
+mval <- t(apply(betas_sub, 1, function(x) log2(x / (1 - x))))
+
+clin_sub$is_brca <- ifelse(clin_sub$genomic_group == "BRCA_Mutant", 1, 0)
+design <- model.matrix(~ is_brca, data = clin_sub)
+fit <- lmFit(mval, design)
+fit2 <- eBayes(fit)
+
+dat <- data.frame(
+  foldchange = fit[["coefficients"]][, 2],
+  logPvalue  = -log10(p.adjust(fit2[["p.value"]][, 2], method = "BY")),
+  geneName   = cpg_sites$gene
+)
+dat$threshold <- as.factor(abs(dat$foldchange) < 1 | dat$logPvalue < -log10(0.01))
+```
+
+```{r methylation-volcano}
+# Volcano plot of methylation differences between the groups.
+meth_volcano <- ggplot(data = dat, aes(x = foldchange, y = logPvalue, color = threshold)) +
+  geom_point(alpha = 0.35, size = 0.8) +
+  scale_colour_manual(values = c("TRUE" = "grey60", "FALSE" = "firebrick")) +
+  geom_vline(xintercept = 1, colour = "#990000", linetype = "dashed") +
+  geom_vline(xintercept = -1, colour = "#990000", linetype = "dashed") +
+  geom_hline(yintercept = -log10(0.05), colour = "#990000", linetype = "dashed") +
+  labs(
+    title = "Differential DNA Methylation: BRCA1/2-Mutant vs. CCNE1-Amplified",
+    subtitle = "Left: Hypermethylated in CCNE1-Amp | Right: Hypermethylated in BRCA1/2-Mut",
+    x = "Log2 Fold Change (M-value)",
+    y = "-log10 Adjusted P-value (BY)"
+  ) +
+  theme_bw(base_size = 14) +
+  theme(legend.position = "none")
+
+print(meth_volcano)
+ggsave("Figure7A_Methylation_Volcano.png", meth_volcano, width = 9, height = 6, dpi = 300)
+```
+
+# Survival analysis
+
+```{r cox-model}
+# Cox proportional hazards model: tests whether genomic group is associated with
+# risk of death after accounting for age and stage.
+# Uses clinic_km, created in the survival-groups chunk above.
+if (!require(survival)) install.packages("survival", repos = "https://cloud.r-project.org")
+library(survival)
+
+#Prepare data for the cox model
+cox_data <- clinic_km %>%
+  mutate(
+    Group = factor(Group, levels = c("BRCA1/2 Mutated", "CCNE1 Amplified", "Neither")),
+    age = as.numeric(age_at_initial_pathologic_diagnosis),
+    stage = case_when(
+      grepl("Stage IV", clinical_stage) ~ "IV",
+      grepl("Stage III", clinical_stage) ~ "III",
+      grepl("Stage I", clinical_stage) ~ "I-II",
+      TRUE ~ NA_character_
+    ),
+    stage = factor(stage, levels = c("III", "IV", "I-II"))
+  ) %>%
+  filter(!is.na(age), !is.na(stage))
+#each group needs enough deaths
+cox_data %>% group_by(Group) %>% summarise(n = n(), deaths = sum(death_event))
+#combines survival time and death
+cox_fit <- coxph(
+  Surv(survival_time, death_event) ~ Group + age + stage,
+  data = cox_data
+)
+```
+
+```{r forest-plot}
+#plots the hazard ratios on a forest plot
+# A ratio above 1 means higher risk of death than the reference
+# (BRCA1/2 Mutated for group, Stage III for stage).
+hr_df <- data.frame(
+  term = c("CCNE1 amp", "Neither", "Age", "Stage IV", "Stage I-II"),
+  HR = exp(coef(cox_fit)),
+  lower = exp(confint(cox_fit))[, 1],
+  upper = exp(confint(cox_fit))[, 2]
+)
+hr_df$term <- factor(hr_df$term, levels = rev(hr_df$term))
+#creates a csv and jpeg of the hazard ratios
+write.csv(hr_df, "hazard_ratios.csv", row.names = FALSE)
+
+jpeg(
+  "hazard_ratio_forest_plot.jpg",
+  width = 1200,
+  height = 800,
+  res = 150
+)
+#Saves the plot as an image
+print(ggplot(hr_df, aes(x = HR, y = term)) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_pointrange(aes(xmin = lower, xmax = upper)) +
+  scale_x_log10() +
+  labs(x = "Hazard ratio (log scale)", y = NULL) +
+  theme_minimal(base_size = 14))
+dev.off()
+```
+```{r}
+# Kaplan-Meier curves: proportion of patients still alive over time in each group.
+# The log-rank test checks whether survival differs between the groups.
+km_fit <- survfit(Surv(survival_time, death_event) ~ Group, data = clinic_km)
+logrank <- survdiff(Surv(survival_time, death_event) ~ Group, data = clinic_km)
+p_value <- 1 - pchisq(logrank$chisq, df = length(logrank$n) - 1)
+group_names <- sub("^Group=", "", names(km_fit$strata))
+
+jpeg("kaplan_meier_by_group.jpg", width = 1200, height = 900, res = 150)
+plot(km_fit, col = c("firebrick", "steelblue", "grey40"), lwd = 2,
+     xlab = "Days", ylab = "Survival probability",
+     main = "Overall Survival by Genomic Group")
+legend("topright", legend = group_names,
+       col = c("firebrick", "steelblue", "grey40"), lwd = 2, bty = "n")
+legend("bottomleft", legend = paste("Log-rank p =", signif(p_value, 3)), bty = "n")
+dev.off()
+```
