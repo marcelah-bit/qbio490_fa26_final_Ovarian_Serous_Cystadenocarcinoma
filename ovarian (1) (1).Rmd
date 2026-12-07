@@ -1,0 +1,228 @@
+---
+title: "ovarian"
+output: html_document
+---
+
+
+```{r setup}
+#Sets relative file path
+      knitr::opts_knit$set(root.dir = normalizePath("~/490_cluster")) 
+```
+
+```{r}
+
+#Loads necessary packages
+library(BiocManager) 
+library(TCGAbiolinks) 
+library(maftools)
+library (knitr)
+library(sesame)
+library(sesameData)
+library(limma)
+library(ggplot2)
+library(dplyr)
+library(survival)
+library(survminer)
+library(SummarizedExperiment)
+```
+
+# Query, Download, and Prepare the data.
+```{r}
+
+#Query, downloads, and prepares the methylation data
+query <- GDCquery(project = "TCGA-OV",
+                  data.category = "DNA Methylation",
+                  data.type = "Methylation Beta Value",
+                  platform = "Illumina Human Methylation 450",
+                  data.format = "Dataframe")
+#GDCdownload(query)      <-- you will need to run this!
+methylation450 <- GDCprepare(query)
+```
+
+```{r}
+
+#Query, downloads, and prepares the clinical data
+clin_query <- GDCquery(project = "TCGA-OV", 
+                       data.category = "Clinical", 
+                       data.type = "Clinical Supplement", 
+                       data.format = 'OV Biotab') 
+#GDCdownload(clin_query) 
+clinical.OVtab.all <- GDCprepare(clin_query) 
+clinic <- clinical.OVtab.all$clinical_patient_ov[-c(1,2),]
+```
+
+```{r}
+
+#matches each patients clinical row to thier mutations
+colnames(clinic)[ colnames(clinic) == "bcr_patient_barcode" ] <- 
+"Tumor_Sample_Barcode" 
+
+
+maf_query <- GDCquery( 
+project = "TCGA-OV", 
+data.category = "Simple Nucleotide Variation", 
+access = "open", 
+data.type = "Masked Somatic Mutation", 
+workflow.type = "Aliquot Ensemble Somatic Variant Merging and Masking" 
+)
+
+#converts the mutation table into maftools
+#GDCdownload(maf_query, method = "api",  files.per.chunk = 100) 
+maf <- GDCprepare(maf_query) 
+maf_object <- read.maf(maf = maf, 
+clinicalData = clinic, 
+isTCGA = TRUE)
+```
+
+```{r}
+#Query, downloads, and prepares the rna gene expression data
+rna_query <- GDCquery(project ="TCGA-OV",
+                      data.category = "Transcriptome Profiling",
+                      data.type = "Gene Expression Quantification", 
+                      workflow.type = "STAR - Counts")
+#GDCdownload(rna_query)
+rna_se <- GDCprepare(rna_query)
+```
+```{r}
+
+#Query, downloads, and prepares the copy number number data. How many copies each tumor has
+cnv_query <- GDCquery(project = "TCGA-OV",
+                      data.category = "Copy Number Variation",
+                      data.type = "Gene Level Copy Number",
+                      workflow.type = "ASCAT3")
+GDCdownload(cnv_query)
+cnv_se <- GDCprepare(cnv_query)
+```
+
+
+
+```{r}
+#checks the size of the RNA seq object
+dim(rna_se@colData)
+dim(rna_se@rowRanges@elementMetadata)
+dim(rna_se@assays@data$unstranded)
+```
+
+```{r}
+
+#looks at row and col data to see whats in them
+
+# colData: 
+rownames(rna_se@colData)
+colnames(rna_se@colData)
+
+# rowRanges:
+rownames(rna_se@rowRanges@elementMetadata)
+colnames(rna_se@rowRanges@elementMetadata)
+
+# what are the rows...?
+
+# unstranded: 
+rownames(rna_se@assays@data$unstranded)
+colnames(rna_se@assays@data$unstranded)
+```
+```{r}
+#Sorts patients into BRCA1/2, CCNE1, or Neither
+#THRESHOLD 1: BRCA1/2 Non-Silent Somatic Mutation with VAF >= 0.05 ---
+brca_muts <- maf %>%
+  filter(Hugo_Symbol %in% c("BRCA1", "BRCA2")) %>%
+  filter(!Variant_Classification %in% c("Silent", "Intron", "3'UTR", "5'UTR", "IGR", "RNA")) %>%
+  mutate(VAF = t_alt_count / t_depth) %>%
+  filter(is.na(VAF) | VAF >= 0.05)
+
+brca_patients <- unique(substr(brca_muts$Tumor_Sample_Barcode, 1, 12))
+
+# --- THRESHOLD 2: High-Level Focal CCNE1 Amplification (Copy Number >= 6) ---
+ccne1_row <- which(rowData(cnv_se)$gene_name == "CCNE1")
+ccne1_cn <- assay(cnv_se, "copy_number")[ccne1_row, ]
+
+ccne1_patients <- unique(substr(names(ccne1_cn)[!is.na(ccne1_cn) & ccne1_cn >= 6], 1, 12))
+
+# --- ASSIGN MUTUALLY EXCLUSIVE BINS ---
+clinic_3group <- clinic %>%
+  mutate(
+    patient_id = substr(Tumor_Sample_Barcode, 1, 12),
+    death_event = ifelse(vital_status == "Dead", 1, 0),
+    days_to_death = suppressWarnings(as.numeric(death_days_to)),
+    days_to_followup = suppressWarnings(as.numeric(last_contact_days_to)),
+    survival_time = ifelse(death_event == 1, days_to_death, days_to_followup),
+    has_BRCA = patient_id %in% brca_patients,
+    has_CCNE1 = patient_id %in% ccne1_patients,
+    Group = case_when(
+      has_CCNE1 & !has_BRCA  ~ "CCNE1 Amplified",
+      has_BRCA & !has_CCNE1  ~ "BRCA1/2 Mutated",
+      !has_CCNE1 & !has_BRCA ~ "Neither",
+      has_CCNE1 & has_BRCA   ~ "Double-Altered (Excluded)"
+    )
+  ) %>%
+  filter(!is.na(survival_time) & survival_time > 0)
+
+# Print exact sample sizes across all bins (including excluded double-altered count)
+print(table(clinic_3group$Group))
+
+# Filter to the 3 mutually exclusive bins for your Kaplan-Meier plot
+clinic_km <- clinic_3group %>%
+  filter(Group != "Double-Altered (Excluded)")
+```
+
+
+```{r}
+#Prepare data for the cox model
+
+cox_data <- clinic_km %>%
+  mutate(
+    Group = factor(Group, levels = c("BRCA1/2 Mutated", "CCNE1 Amplified", "Neither")),
+    age = as.numeric(age_at_initial_pathologic_diagnosis),
+    stage = case_when(
+      grepl("Stage IV", clinical_stage) ~ "IV",
+      grepl("Stage III", clinical_stage) ~ "III",
+      grepl("Stage I", clinical_stage) ~ "I-II",
+      TRUE ~ NA_character_
+    ),
+    stage = factor(stage, levels = c("III", "IV", "I-II"))
+  ) %>%
+  filter(!is.na(age), !is.na(stage))
+#each group needs enough deaths
+cox_data %>% group_by(Group) %>% summarise(n = n(), deaths = sum(death_event))
+#combinds survival time and death
+cox_fit <- coxph(
+  Surv(survival_time, death_event) ~ Group + age + stage,
+  data = cox_data
+)
+```
+```{r}
+#creates folder for output files
+dir.create(
+  "/home1/hcosulli/490_cluster/qbio490_fa26_final_cancertype/outputs",
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+setwd("/home1/hcosulli/490_cluster/qbio490_fa26_final_cancertype/outputs")
+#plots the hazard ratios on a forest plot
+hr_df <- data.frame(
+  term = c("CCNE1 amp", "Neither", "Age", "Stage IV", "Stage I-II"),
+  HR = exp(coef(cox_fit)),
+  lower = exp(confint(cox_fit))[, 1],
+  upper = exp(confint(cox_fit))[, 2]
+)
+hr_df$term <- factor(hr_df$term, levels = rev(hr_df$term))
+#creates a csv and jpeg of the hazard ratios
+write.csv(hr_df, "hazard_ratios.csv", row.names = FALSE)
+
+jpeg(
+  "hazard_ratio_forest_plot.jpg",
+  width = 1200,
+  height = 800,
+  res = 150
+)
+#Saves the plot as an image
+ggplot(hr_df, aes(x = HR, y = term)) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_pointrange(aes(xmin = lower, xmax = upper)) +
+  scale_x_log10() +
+  labs(x = "Hazard ratio (log scale)", y = NULL) +
+  theme_minimal(base_size = 14)
+```
+
+
